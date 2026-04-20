@@ -1,0 +1,70 @@
+REVIEW THIS CODE, DEBUG AND REFINE IT. DO NOT GO EASY ON IT. MAKE IT 10x BETTER ON THE OUTPUT: 
+Assessment: Skill-Update Capability — Bloat or Essential?
+Your proposed addition — easy access for manually updating skill files and parameters, for both strategy optimisation and sub-agent tuning — is not bloat. It is a critical missing piece, and here is why.
+The current plan does define a re-optimise workflow and a strategy-refiner agent, but those are agent-driven flows triggered by the kill-switch or backtest cycles. They do not cover the scenario where you, as the operator, want to manually intervene to tweak a parameter, adjust a skill's behaviour, or tune a sub-agent's prompt/config outside of a formal re-optimise cycle. Without a dedicated interface for this, you would need to directly edit raw files across multiple directories with no guardrails, no versioning checkpoint, and no audit trail — which directly contradicts the plan's own reproducibility imperative (Wire #10).
+The plan also defines skills as "tightly-scoped" modules, which means they will accumulate their own internal parameters over time. A skills/market-conditions/ module will eventually have weighting parameters, regime thresholds, and session window configs. There is currently no structured path for you to update those without touching implementation files.
+The addition therefore belongs in the specification as its own canonical skill: skills/tuning/ — a governed interface for human-initiated parameter and skill updates, with full versioning and audit logging consistent with the rest of the architecture.
+
+Revised Specification — Full Input Consolidation
+Below is the complete set of revisions and additions to hand to Claude Code. These should be applied as a diff/patch against the current plan document.
+
+1. Terminology Glossary — New Canonical Term
+Add the following row to the glossary table:
+Term (canonical)ClassificationMeaningFuture skill / moduletuningHuman operator workflowGoverned interface for manual updates to skill parameters, strategy slots, and sub-agent configs outside of automated re-optimise cycles. Every change is version-stamped and audit-logged.skills/tuning/ + core/risk/tuning_guard.py
+
+2. market-conditions — Confirmed Signal Set
+Replace the placeholder description with the following confirmed components. The MarketConditions contract in core/contracts/ must include all of these fields from Day 1:
+Confirmed Day-1 signals: Session (London / NY / Tokyo / Sydney), Volatility regime (ATR-based), News proximity (economic calendar), DXY state, and the full currency index suite — DXY, EXY, BXY, SXY, AXY, JXY — sourced via synthetic derivation from constituent pair OHLC data already in the feed, with a manual CSV import path as a fallback.
+Placeholder section — additional contextual conditions: The MarketConditions schema must include a typed additional_conditions: list[ContextualCondition] field with a ContextualCondition interface (name, value, source, version). This slot is intentionally empty at Phase 0 and is designed to receive new high-probability-setup confirmation factors at any time without a schema migration. Document this clearly in core/contracts/market_conditions.py.
+
+3. successful-play / unsuccessful — Confirmed Threshold
+
+successful-play: A completed trade that reached 1:1 R-multiple or better.
+unsuccessful: Any completed trade that did not meet this threshold (hit SL, or closed below 1:1 R).
+This is the canonical threshold in core/trade_outcome.py. The R-multiple boundary must be configurable per-strategy-version but defaults to 1.0.
+
+
+4. kill-switch — Confirmed Logic (replace placeholder entirely)
+The kill-switch governs two distinct failure modes with different responses:
+Mode A — Single-pair failure. Trips when 2 consecutive unsuccessful trades occur on the same individual forex pair. Response: the dedicated-market-analyst-agent (a new named sub-agent, see Section 6) analyses the specific pair to determine cause. If isolated to that pair, the system proceeds with re-optimise → backtest → proposal for manual human confirmation before resuming live ops on that pair. Other pairs continue unaffected.
+Mode B — Correlated/multi-pair failure. Trips when 1 unsuccessful trade occurs per pair while trading correlated assets simultaneously, signifying a common strategy failure across the correlation cluster. Response: all operations stop immediately. The system awaits manual human input — updated context, revised strategy factors — and does not resume until the updated strategy has produced 5 consecutive successful trades in backtesting. Upon achieving that threshold, the agent presents a full results summary and requests manual human confirmation before live ops resume.
+Both modes must be implemented as distinct enum states in core/risk/kill_switch.py: SINGLE_PAIR_PAUSE and FULL_STOP. The configurable threshold for Mode A (currently 2) must be exposed in kill_switch_config.yaml with no hardcoded default.
+
+5. re-optimise — Confirmed Governance Model
+Hybrid model: The strategy-refiner agent operates autonomously for minor parameter tweaks (weighting adjustments, threshold nudges, filter tuning) but requires explicit manual human approval for any change to core strategy rules (entry conditions, invalidation logic, sizing model, target structure).
+Every autonomous tweak — no matter how small — must produce a timestamped report entry in the audit log. No tweak is silent. The human approval gate for rule changes must be surfaced in the web UI as a blocking proposal card before the change is committed.
+
+6. New Sub-Agent: dedicated-market-analyst-agent
+Add to agents/:
+agents/
+└── market-analyst/        # dedicated-market-analyst-agent
+This agent is responsible for post-trade forensic analysis when the kill-switch trips. Its responsibilities are: identify the cause of the unsuccessful trade(s), classify the failure mode (pair-specific vs strategy-wide), produce a structured report, and — in Mode A — hand off to the strategy-refiner and backtest-runner agents with the failure context pre-loaded. It must have read access to the full trade journal, the feature store snapshot at trade time, and the market-conditions bundle for the affected bar(s).
+
+7. New Skill: skills/tuning/
+Add to the plugins directory and the glossary. The tuning skill provides a governed, version-safe interface for the following human-initiated operations:
+
+Strategy parameter updates: Modify any field in strategy.yaml or the StrategyRules contract (e.g. target R-multiple, session filters, sizing parameters) with automatic version tagging and a diff recorded in the audit log.
+Market-conditions slot updates: Add or modify entries in the additional_conditions placeholder section without requiring a schema migration.
+Sub-agent config updates: Modify agent prompt templates, tool configurations, and threshold parameters for any sub-agent (strategy-refiner, pattern-recognition, backtest-runner, correlation-scout, market-analyst) through a structured YAML interface rather than raw file edits.
+Skill parameter updates: Modify internal thresholds and weightings for any canonical skill (price-action, key-levels, market-conditions, asset-correlation, etc.) with the same version-stamp and audit-log discipline.
+
+Every change made through tuning is: stamped with a version tag, recorded in the audit log with the operator-supplied reason, and linked to any subsequent backtest runs so results remain reproducible and attributable. This is the only sanctioned path for manual parameter intervention. Direct file edits outside this interface are explicitly documented as unsanctioned and will break reproducibility guarantees.
+The tuning_guard.py module in core/risk/ enforces that no change can be committed to a skill or agent config while a live trade is open or while the kill-switch is in FULL_STOP state.
+
+8. FX Universe — Confirmed
+Replace the seed universe placeholder with: all G10 pairs (EUR/USD, GBP/USD, USD/JPY, USD/CHF, USD/CAD, AUD/USD, NZD/USD, EUR/GBP, EUR/JPY, EUR/CHF, EUR/CAD, EUR/AUD, EUR/NZD, GBP/JPY, GBP/CHF, GBP/CAD, GBP/AUD, GBP/NZD, AUD/JPY, AUD/CHF, AUD/CAD, AUD/NZD, NZD/JPY, NZD/CHF, CAD/JPY, CAD/CHF, CHF/JPY). The data-feed backfill script must iterate this full list at Phase 1.
+
+9. my-strategy — Deferred Placeholder
+Entry conditions, invalidation logic, targets, and sizing rules are deferred and will be provided as a separate formal document before Phase 3. The strategy.yaml file and StrategyRules pydantic interface must be scaffolded with clearly labelled # TODO: SUPPLIED BY OPERATOR comments on every deferred field, so the interface shape is correct but no logic is assumed.
+
+10. Open Items — Updated
+Remove "Whether re-optimise is human-gated or agent-autonomous" (now resolved). The remaining open items before Phase 3 are: the concrete my-strategy rules, the kill-switch Mode A threshold value (N, currently defaulting to 2 in the confirmed logic but exposed as configurable), and any additional ContextualCondition entries the operator wishes to pre-populate before the signal engine is built.
+
+This full block can be provided directly to Claude Code as a revision instruction set against the existing plan document. The tuning skill in particular should be added to Phase 0's critical files list, as the scaffold for skills/tuning/skill.yaml and core/risk/tuning_guard.py needs to exist before any other skill accumulates parameters worth tuning.Q: For the seed FX universe — which pairs beyond majors + CHF crosses should be included from Day 1?
+A: Add all G10 pairsQ: For the currency index signals (DXY, EXY, BXY, SXY, AXY, JXY) — how should these be sourced?
+A: Ingest from a separate data provider (e.g. TradingView export, investing.com)12:36 amNoted — that supersedes the earlier answer on currency index sourcing. Here is the corrected entry for Section 7 of the revision spec:
+
+Correction: Currency Index Sourcing (replaces Section 2 of the revision spec)
+The currency index suite — DXY, EXY, BXY, SXY, AXY, JXY — will be ingested from a separate data provider (TradingView export or investing.com CSV) rather than derived synthetically. The data-feed service must therefore implement a dedicated index_importer.py module alongside backfill.py, responsible for ingesting, normalising, and aligning externally sourced index data to the same UTC-epoch-ms timestamp format and Parquet storage layout as the OANDA OHLC feed.
+The MarketConditions contract still includes all six indices as confirmed Day-1 fields, but their data lineage is flagged as source: external_import in the feature-store metadata — distinct from source: oanda_v20 — so backtest reproducibility audits can account for the different provenance. A reingestion script must be provided so the index data can be refreshed from a new export file at any time without manual path edits.
+The synthetic derivation path is removed from the plan entirely for these indices. If a constituent-pair-based fallback is ever needed in future, it can be added as an extension to index_importer.py at that time.
